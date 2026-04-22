@@ -1,0 +1,173 @@
+---
+title: "Prediction Project"
+author: "HaiyanChen"
+date: "2026-04-21"
+output: html_document
+---
+
+## Overview
+This report focuses on developing a predictive model based on accelerometer data collected from sensors placed on the belt, forearm, arm, and dumbbell. Four modeling approaches are implemented: Recursive Partitioning and Regression Trees (rpart), Random Forest (rf), Gradient Boosting Machine (gbm), and a stacking ensemble that combines the first three models using random forest as the meta-learner. These methods are selected because they are non-parametric machine learning algorithms that do not require checking data distribution assumptions or other pre-conditions before application. Model performance is evaluated using a hold-out validation set, and the best model is selected based on accuracy. The final model is then applied to predict outcomes for the unseen test cases.
+
+## Download data
+```{r download_data, echo = TRUE}
+setwd("E:/coursera_temporary/quiz_environment")
+
+# Download training file
+fileUrl <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv"
+download.file(fileUrl,destfile="E:/coursera_temporary/Practical_Machine_Learning/training.csv",method="curl")
+
+# Download testing file
+fileUrl <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv"
+download.file(fileUrl,destfile="E:/coursera_temporary/Practical_Machine_Learning/testing.csv",method="curl")
+
+# Read data into R
+training = read.csv("E:/coursera_temporary/Practical_Machine_Learning/training.csv")
+testing = read.csv("E:/coursera_temporary/Practical_Machine_Learning/testing.csv")
+```
+
+## Data cleaning
+Due to the presence of missing values or NAs in some variables of the original testing and training files, I removed those variables along with irrelevant variables such as "X", "user_name", "raw_timestamp_part_1", "raw_timestamp_part_2", "cvtd_timestamp", "new_window", and "num_window" that are not relevant to building the model.
+```{r data_cleaning, echo = TRUE, results = "hide", warning = FALSE}
+# Load packages
+library(caret)
+library(caretEnsemble)
+
+# 1. Convert empty strings to NA
+training[training == ""] <- NA
+testing[testing == ""] <- NA
+
+# 2. Remove high-NA variables
+na_ratio <- sapply(training, function(x) mean(is.na(x)))
+training_clean <- training[, na_ratio < 0.95]
+
+# 3. Remove irrelevant columns
+training_clean <- training_clean[, !(names(training_clean) %in% c(
+  "X", "user_name",
+  "raw_timestamp_part_1", "raw_timestamp_part_2",
+  "cvtd_timestamp", "new_window", "num_window"
+))]
+
+# 4. Define predictors (IMPORTANT FIX)
+predictor_names <- setdiff(names(training_clean), "classe")
+
+# keep only variables that also exist in testing (SAFE FIX)
+predictor_names <- predictor_names[predictor_names %in% names(testing)]
+
+# 5. Align testing dataset (FIXED)
+testing_clean <- testing[, predictor_names, drop = FALSE]
+```
+
+## Train-test split (for model evaluation ONLY)
+I split the training_clean data into 70% training set and 30% validation set
+```{r train_test_split, echo = TRUE}
+set.seed(125)
+inTrain <- createDataPartition(training_clean$classe, p = 0.7, list = FALSE)
+
+train_split <- training_clean[inTrain, ]
+test_split  <- training_clean[-inTrain, ]
+```
+
+## Cross-validation setup
+To ensure reliable model evaluation and prevent overfitting, I used 5-fold cross-validation. The data is randomly split into 5 equal parts. For each fold, the model is trained on 4 parts and validated on the remaining 1 part. This process is repeated 5 times, and the final performance is the average across all folds. I chose 5-fold cross-validation because it provides a good balance between computational efficiency and accurate performance estimation. It uses the data more efficiently than a single train-validation split and helps ensure that the model generalizes well to unseen data. The random seed is set to 125 to make the results reproducible.
+```{r cross_validation_setup, echo = TRUE, results = "hide"}
+set.seed(125)  # Set seed for reproducibility
+
+control <- trainControl(
+  method = "cv",                 # Use cross-validation
+  number = 5,                    # Number of folds (5-fold CV)
+  savePredictions = "final",     # Save CV predictions (required for stacking)
+  classProbs = TRUE              # Calculate class probabilities
+)
+```
+
+## Train models
+```{r train_model, echo = TRUE, results = "hide"}
+model_list <- caretList(
+  classe ~ .,                  # Predict Class using all predictors
+  data =  train_split,            # Training dataset
+  trControl = control,        # Cross-validation settings
+  methodList = c("rpart", "rf", "gbm")  # Models: decision tree, random forest, GBM
+)
+```
+
+## Stacking model
+```{r stacking_model, echo = TRUE, results = "hide"}
+stack_model <- caretStack(
+  model_list,                                   # Base models to combine
+  method = "rf",                                # Use random forest as meta-model
+  trControl = trainControl(method = "cv", number = 5)  # Cross-validation for stacking
+)
+```
+
+## Model evaluation (VALIDATION SET ONLY)
+In this part, we will evaluate the pre-built models (rpart, rf, gbm, stacking model) on the validation set (test_split) , which was held out from the training data. Based on their accuracy scores, we will identify the best-performing model.
+
+```{r model_evaluation_simple, echo = TRUE}
+# Prepare data
+# Check the class of test_split$classe and ensure it's a factor variable 
+test_split$classe <- factor(test_split$classe) 
+
+# Get predictions for each model (rpart, rf, gbm, stacking)
+predictions <- list(
+  rpart = predict(model_list$rpart, test_split),
+  rf = predict(model_list$rf, test_split),
+  gbm = predict(model_list$gbm, test_split),
+  stacking = predict(stack_model, test_split)
+)
+
+# Convert stacking model predictions to class labels if necessary
+if (!inherits(predictions$stacking, "factor")) {
+  if (is.matrix(predictions$stacking) || is.data.frame(predictions$stacking)) {
+    # Fixed: use predictions$stacking instead of x
+    predictions$stacking <- apply(predictions$stacking, 1, function(x) 
+      colnames(predictions$stacking)[which.max(x)])
+  }
+  predictions$stacking <- factor(predictions$stacking)
+}
+
+# Ensure predictions are factors with the same levels as test_split$classe
+target_levels <- levels(test_split$classe)
+predictions <- lapply(predictions, factor, levels = target_levels)
+
+# Create confusion matrices for all models
+cm_list <- lapply(predictions, confusionMatrix, reference = test_split$classe)
+
+# Combine results into a single data frame
+accuracy_compare <- data.frame(
+  Model = c("rpart", "rf", "gbm", "stacking"),
+  Accuracy = sapply(cm_list, function(cm) cm$overall["Accuracy"]),
+  CI_Lower = sapply(cm_list, function(cm) cm$overall["AccuracyLower"]),
+  CI_Upper = sapply(cm_list, function(cm) cm$overall["AccuracyUpper"]),
+  P_Value = sapply(cm_list, function(cm) cm$overall["AccuracyPValue"]),
+  Out_of_Sample_Error = 1 - sapply(cm_list, function(cm) cm$overall["Accuracy"]),
+  Error_CI_Lower = 1 - sapply(cm_list, function(cm) cm$overall["AccuracyUpper"]),
+  Error_CI_Upper = 1 - sapply(cm_list, function(cm) cm$overall["AccuracyLower"])
+)
+
+# Print comparison table
+print(accuracy_compare)
+
+# Find and display the best model
+best <- accuracy_compare[which.max(accuracy_compare$Accuracy), ]
+cat("\n===== Best Model =====\n")
+cat("Model:", best$Model, "\n")
+cat("Accuracy:", round(best$Accuracy, 4), "\n")
+cat("95% CI: [", round(best$CI_Lower, 4), ",", round(best$CI_Upper, 4), "]\n")
+cat("P-value:", format(best$P_Value, scientific = TRUE), "\n")
+cat("Out-of-sample error:", round(best$Out_of_Sample_Error, 4), "\n")
+cat("95% CI for error: [", round(best$Error_CI_Lower, 4), ",", round(best$Error_CI_Upper, 4), "]\n")
+```
+According to the result, the best model is `r best$Model`, with the largest accuracy `r round(best$Accuracy, 4)` (95% CI: `r round(best$CI_Lower, 4)` to `r round(best$CI_Upper, 4)`).
+
+## Final prediction
+Finally, we use the best model (`r best$Model`) to predict the testing clean dataset.
+```{r final_prediction, echo = TRUE, results = "hide"}
+final_pred <- predict(stack_model, testing_clean)
+
+results <- data.frame(
+  problem_id = testing$problem_id, 
+  classe = final_pred
+)
+
+results
+```
